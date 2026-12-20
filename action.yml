@@ -1,6 +1,6 @@
 name: "StructMint PDF Invoice & Table Diff"
 author: "StructMint"
-description: "Extract and diff multi-page borderless PDF invoice/schedule tables by composite row key; catches changed lines even when totals match."
+description: "Diff multi-page borderless PDF invoice/schedule tables by composite row key; catches line changes even if totals match."
 branding:
   icon: "file-text"
   color: "blue"

@@ -775,7 +775,10 @@ def test_agent_files_packaging_and_warning_free_cli() -> None:
     import pdf_table_diff
 
     repo_root = Path(__file__).resolve().parents[1]
-    assert pdf_table_diff.__version__ == "0.1.1"
+    assert pdf_table_diff.__version__ == "0.1.2"
+    action_yml = (repo_root / "action.yml").read_text(encoding="utf-8")
+    desc_line = next(line for line in action_yml.splitlines() if line.startswith("description:"))
+    assert len(desc_line.split(":", 1)[1].strip().strip('"')) < 125
     for fname in ("AGENTS.md", "CLAUDE.md"):
         fpath = repo_root / fname
         assert fpath.is_file()

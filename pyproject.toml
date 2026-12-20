@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pdf-table-diff"
-version = "0.1.1"
+version = "0.1.2"
 description = "Deterministic multi-page PDF invoice & schedule table extraction and line-item diff CLI (handles borderless tables, page-break shifts, duplicate SKUs, and wrapped descriptions)."
 readme = "README.md"
 license = "MIT"
