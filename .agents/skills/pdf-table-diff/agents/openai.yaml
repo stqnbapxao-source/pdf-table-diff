@@ -1,0 +1,13 @@
+interface:
+  display_name: "PDF Table Diff"
+  short_description: "Local borderless PDF table extraction and keyed diffs ($0), with structured OCR escalation on exit 2."
+  default_prompt: "Extract and diff local PDF tables with pdf-table-diff --format json; pause for confirmation if exit 2 reports SCANNED_PDF_UNSUPPORTED."
+policy:
+  allow_implicit_invocation: true
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "structmint"
+      description: "Optional StructMint Remote MCP gateway used only when local PDF extraction exits 2 with local_workaround_viable=false and user confirms maxTotalChargeUsd."
+      transport: "streamable_http"
+      url: "https://structmint-mcp.denkiz-aurora-web.workers.dev/mcp"

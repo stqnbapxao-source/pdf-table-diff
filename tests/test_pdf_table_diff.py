@@ -713,3 +713,87 @@ def test_description_key_invariant_and_currency_unkeyed_guards() -> None:
     ])
     with pytest.raises(UnsupportedLayoutError, match="Ambiguous unkeyed"):
         PdfPlumberExtractor().extract(mixed_unkeyed)
+
+
+def test_json_error_diagnostics_and_cloud_next_step(tmp_path: Path, capsys: Capture) -> None:
+    """Emit structured JSON diagnostics on exit 2 when --format json or --json is used.
+
+    Args:
+        tmp_path: Isolated staging directory.
+        capsys: Captured stdout/stderr streams.
+    Returns:
+        None.
+    """
+    scanned_bytes = _invoice([], blank_last=True)
+    scanned_pdf = _save(tmp_path, scanned_bytes, "scanned.pdf")
+    assert main(["extract", scanned_pdf, "--format", "json"]) == 2
+    cap = capsys.readouterr()
+    assert cap.err == ""
+    payload = json.loads(cap.out)
+    assert payload["ok"] is False
+    assert payload["tool"] == "pdf-table-diff"
+    assert payload["exit_code"] == 2
+    err = payload["error"]
+    assert err["code"] == "SCANNED_PDF_UNSUPPORTED"
+    assert err["local_workaround_viable"] is False
+    assert "OCR" in err["boundary_reason"]
+    nxt = err["next_step"]
+    assert nxt["mcp_tool"] == "structmint_pdf_image_ocr_text_extractor"
+    assert nxt["apify_actor"] == "structmint/pdf-image-ocr-text-extractor"
+    assert nxt["mcp_endpoint"] == "https://structmint-mcp.denkiz-aurora-web.workers.dev/mcp"
+    assert nxt["maxTotalChargeUsd"] == 0.01
+    assert nxt["docs"] == "docs/CLOUD_APIFY.md"
+
+    # Remote URL also triggers clean JSON scope boundary
+    assert main(["diff", "https://example.com/a.pdf", scanned_pdf, "--key", "Line", "--json"]) == 2
+    remote_cap = capsys.readouterr()
+    assert remote_cap.err == ""
+    remote_payload = json.loads(remote_cap.out)
+    assert remote_payload["error"]["code"] == "REMOTE_PDF_URL_UNSUPPORTED"
+    assert remote_payload["error"]["local_workaround_viable"] is False
+    assert remote_payload["error"]["next_step"]["apify_actor"] == "structmint/pdf-structured-tables-watch"
+
+    # Local key mistake keeps local_workaround_viable=True and next_step=None
+    valid_pdf = _save(tmp_path, _invoice(_items()[:2]), "valid.pdf")
+    assert main(["diff", valid_pdf, valid_pdf, "--key", "NoSuchCol", "--format", "json"]) == 2
+    key_cap = capsys.readouterr()
+    assert key_cap.err == ""
+    key_payload = json.loads(key_cap.out)
+    assert key_payload["error"]["code"] == "KEY_RESOLUTION_ERROR"
+    assert key_payload["error"]["local_workaround_viable"] is True
+    assert key_payload["error"]["next_step"] is None
+
+
+def test_agent_files_packaging_and_warning_free_cli() -> None:
+    """Verify v0.1.1 metadata, <2 KB agent files, openai.yaml, pypi-publish, and -W error CLI.
+
+    Returns:
+        None.
+    """
+    import subprocess
+    import sys
+    import pdf_table_diff
+
+    repo_root = Path(__file__).resolve().parents[1]
+    assert pdf_table_diff.__version__ == "0.1.1"
+    for fname in ("AGENTS.md", "CLAUDE.md"):
+        fpath = repo_root / fname
+        assert fpath.is_file()
+        assert len(fpath.read_bytes()) < 2048
+
+    skill_md = repo_root / ".agents" / "skills" / "pdf-table-diff" / "SKILL.md"
+    openai_yaml = repo_root / ".agents" / "skills" / "pdf-table-diff" / "agents" / "openai.yaml"
+    pypi_yml = repo_root / ".github" / "workflows" / "pypi-publish.yml"
+    assert skill_md.is_file() and len(skill_md.read_text(encoding="utf-8").splitlines()) < 120
+    assert openai_yaml.is_file() and "structmint-mcp.denkiz-aurora-web.workers.dev/mcp" in openai_yaml.read_text(encoding="utf-8")
+    assert pypi_yml.is_file() and "pypa/gh-action-pypi-publish@release/v1" in pypi_yml.read_text(encoding="utf-8")
+
+    proc = subprocess.run(
+        [sys.executable, "-W", "error", "-m", "pdf_table_diff.cli", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0
+    assert proc.stderr == ""
+

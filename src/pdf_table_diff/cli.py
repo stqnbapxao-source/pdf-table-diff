@@ -129,6 +129,148 @@ def _report(result: DiffResult, markdown: bool) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+_MCP_ENDPOINT = "https://structmint-mcp.denkiz-aurora-web.workers.dev/mcp"
+_REMOTE_URL_PREFIXES = ("http://", "https://", "http:/", "https:/")
+
+
+def _wants_json_mode(argv: Sequence[str] | None, parsed_format: str | None = None) -> bool:
+    """Detect whether the CLI invocation requested JSON output.
+
+    Args:
+        argv: Explicit CLI argument vector, or None to inspect ``sys.argv[1:]``.
+        parsed_format: Parsed ``--format`` value if argument parsing succeeded.
+
+    Returns:
+        True when ``--format json`` or ``--json`` was requested.
+    """
+    if parsed_format == "json":
+        return True
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    for idx, token in enumerate(tokens):
+        if token == "--json" or token == "--format=json":
+            return True
+        if token == "--format" and idx + 1 < len(tokens) and tokens[idx + 1] == "json":
+            return True
+    return False
+
+
+def _has_remote_url(paths: Sequence[Path]) -> bool:
+    """Check whether any CLI input path looks like an HTTP(S) URL.
+
+    Args:
+        paths: Input path arguments supplied to the command.
+
+    Returns:
+        True if any argument begins with an HTTP or HTTPS scheme prefix.
+    """
+    return any(str(path).casefold().startswith(_REMOTE_URL_PREFIXES) for path in paths)
+
+
+def _error_payload(exc: Exception, source_paths: Sequence[Path]) -> dict[str, object]:
+    """Build a structured JSON error payload with honest local-vs-cloud routing.
+
+    Args:
+        exc: Domain or I/O exception captured during CLI execution.
+        source_paths: Input PDF paths provided by the caller.
+
+    Returns:
+        JSON-serializable error envelope preserving exit code 2 semantics.
+    """
+    message = str(exc)
+    lowered = message.casefold()
+
+    if isinstance(exc, PdfReadError) and _has_remote_url(source_paths):
+        code = "REMOTE_PDF_URL_UNSUPPORTED"
+        local_viable = False
+        reason = (
+            "pdf-table-diff runs strictly offline on local PDF files; remote URL "
+            "fetching and scheduled Watch Mode diffs require hosted execution."
+        )
+        next_step: dict[str, object] | None = {
+            "type": "optional_cloud_mcp",
+            "mcp_tool": "structmint_extract_diff_pdf_tables",
+            "apify_actor": "structmint/pdf-structured-tables-watch",
+            "mcp_endpoint": _MCP_ENDPOINT,
+            "estimated_cost_usd": 0.006,
+            "maxTotalChargeUsd": 0.01,
+            "free_allowance_note": (
+                "Covered by Apify $5/mo free starter credit ($0.006/PDF + $0.00005/GB start); "
+                "set maxTotalChargeUsd=0.01."
+            ),
+            "docs": "docs/CLOUD_APIFY.md",
+        }
+    elif isinstance(exc, UnsupportedLayoutError):
+        is_scanned = any(
+            marker in lowered for marker in ("too little text", "no pages", "scanned")
+        )
+        if is_scanned:
+            code = "SCANNED_PDF_UNSUPPORTED"
+            reason = (
+                "PDF pages lack an embedded text layer (scanned/image PDF). Local "
+                "text-layer extraction refuses to guess; requires RapidOCR/PaddleOCR "
+                "ONNX and 4-angle orientation recovery."
+            )
+            cost = 0.0025
+            note = (
+                "Covered by Apify $5/mo free starter credit ($0.0025/OCR page + "
+                "$0.00005/GB start); set maxTotalChargeUsd=0.01."
+            )
+        else:
+            code = "UNSUPPORTED_PDF_LAYOUT"
+            reason = (
+                "PDF table layout exceeds deterministic local column heuristics "
+                "(e.g., rotated Form XObjects, competing headers, or irregular grids); "
+                "requires OCR bounding-box recovery."
+            )
+            cost = 0.0025
+            note = (
+                "Covered by Apify $5/mo free starter credit ($0.0025/OCR page, or "
+                "structmint/pdf-structured-tables-watch $0.006/PDF); set maxTotalChargeUsd=0.01."
+            )
+        local_viable = False
+        next_step = {
+            "type": "optional_cloud_mcp",
+            "mcp_tool": "structmint_pdf_image_ocr_text_extractor",
+            "apify_actor": "structmint/pdf-image-ocr-text-extractor",
+            "mcp_endpoint": _MCP_ENDPOINT,
+            "estimated_cost_usd": cost,
+            "maxTotalChargeUsd": 0.01,
+            "free_allowance_note": note,
+            "docs": "docs/CLOUD_APIFY.md",
+        }
+    elif isinstance(exc, KeyResolutionError):
+        code = "KEY_RESOLUTION_ERROR"
+        local_viable = True
+        reason = (
+            "Specified --key column is missing, blank, or duplicated in the local "
+            "table; pass a unique column or composite key such as --key Line,SKU."
+        )
+        next_step = None
+    elif isinstance(exc, PdfReadError):
+        code = "PDF_READ_ERROR"
+        local_viable = True
+        reason = "Local PDF file is missing, unreadable, password-protected, or damaged."
+        next_step = None
+    else:
+        code = "IO_ERROR"
+        local_viable = True
+        reason = "Local filesystem read/write failed or --output overwrite guard triggered."
+        next_step = None
+
+    return {
+        "ok": False,
+        "tool": "pdf-table-diff",
+        "exit_code": 2,
+        "error": {
+            "code": code,
+            "message": message,
+            "boundary_reason": reason,
+            "local_workaround_viable": local_viable,
+            "next_step": next_step,
+        },
+    }
+
+
 class DiffCommand:
     """Coordinate argument parsing, local extraction, comparison and output.
 
@@ -197,13 +339,21 @@ class DiffCommand:
         Returns:
             Zero for success, one for differences, two for invalid input or I/O failure.
         """
+        args: argparse.Namespace | None = None
+        source_paths: tuple[Path, ...] = ()
         try:
             args = self._parser().parse_args(argv)
             extractor = PdfPlumberExtractor()
             if args.command == "extract":
+                source_paths = (args.pdf,)
+                if _has_remote_url(source_paths):
+                    raise PdfReadError(f"Remote PDF URL is outside offline scope: {args.pdf}")
                 table = extractor.extract(args.pdf)
                 self._write(_extract_output(table, args.format), args.output, (args.pdf,))
                 return 0
+            source_paths = (args.before, args.after)
+            if _has_remote_url(source_paths):
+                raise PdfReadError("Remote PDF URL is outside offline scope")
             before = extractor.extract(args.before, args.key)
             after = extractor.extract(args.after, args.key)
             result = TableDiffer().diff(before, after, args.key)
@@ -215,7 +365,12 @@ class DiffCommand:
         except SystemExit as exc:
             return int(exc.code or 0)
         except (PdfReadError, UnsupportedLayoutError, KeyResolutionError, OSError) as exc:
-            print(f"pdf-table-diff error — {exc}", file=sys.stderr)
+            parsed_fmt = getattr(args, "format", None) if args is not None else None
+            if _wants_json_mode(argv, parsed_fmt):
+                payload = _error_payload(exc, source_paths)
+                sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+            else:
+                print(f"pdf-table-diff error — {exc}", file=sys.stderr)
             return 2
 
 
