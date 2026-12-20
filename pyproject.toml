@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pdf-table-diff"
+version = "0.1.0"
+description = "Deterministic multi-page PDF invoice & schedule table extraction and line-item diff CLI (handles borderless tables, page-break shifts, duplicate SKUs, and wrapped descriptions)."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [{ name = "StructMint" }]
+keywords = ["pdf", "table-extraction", "invoice-diff", "pdfplumber", "github-action", "cli"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Office/Business :: Financial",
+    "Topic :: Text Processing",
+]
+dependencies = [
+    "pdfplumber>=0.11.9,<0.12",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "reportlab>=4.0",
+]
+
+[project.scripts]
+pdf-table-diff = "pdf_table_diff.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/stqnbapxao-source/pdf-table-diff"
+Repository = "https://github.com/stqnbapxao-source/pdf-table-diff"
+Issues = "https://github.com/stqnbapxao-source/pdf-table-diff/issues"
+Cloud = "https://stqnbapxao-source.github.io/structmint-blue-ocean-benchmarks/"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
