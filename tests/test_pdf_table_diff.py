@@ -797,3 +797,53 @@ def test_agent_files_packaging_and_warning_free_cli() -> None:
     assert proc.returncode == 0
     assert proc.stderr == ""
 
+
+def test_swapped_inputs_symmetry_preserves_counts_and_reverses_deltas(
+    tmp_path: Path, capsys: Capture
+) -> None:
+    """Swapping before/after documents reverses cell deltas and page relocations symmetrically.
+
+    Args:
+        tmp_path: Isolated staging directory.
+        capsys: Captured stdout/stderr streams.
+    Returns:
+        None.
+    """
+    rows_a = [
+        ("001", "DUP-100", "Bracket assembly", "5", "3.25", "16.25"),
+        ("002", "BOLT-10", "Stainless fastener", "10", "1.00", "10.00"),
+        ("003", "SEAL-04", "Rubber gasket", "4", "2.50", "10.00"),
+        ("004", "CABLE-9", "Power harness", "2", "5.00", "10.00"),
+        ("005", "DUP-100", "Bracket assembly", "8", "3.25", "26.00"),
+        ("006", "PLATE-2", "Mounting plate", "1", "12.00", "12.00"),
+    ]
+    rows_b = [
+        ("001", "DUP-100", "Bracket assembly", "6", "3.25", "19.50"),
+        ("002", "BOLT-10", "Stainless fastener", "10", "1.00", "10.00"),
+        ("003", "SEAL-04", "Rubber gasket", "4", "2.50", "10.00"),
+        ("004", "CABLE-9", "Power harness", "2", "5.00", "10.00"),
+        ("005", "DUP-100", "Bracket assembly", "7", "3.25", "22.75"),
+        ("006", "PLATE-2", "Mounting plate", "1", "12.00", "12.00"),
+    ]
+    pdf_a = _save(tmp_path, _invoice(rows_a, split=4), "edition_a.pdf")
+    pdf_b = _save(tmp_path, _invoice(rows_b, split=3), "edition_b.pdf")
+
+    assert main(["diff", pdf_a, pdf_b, "--key", "Line", "--format", "json"]) == 1
+    fwd = json.loads(capsys.readouterr().out)
+    assert main(["diff", pdf_b, pdf_a, "--key", "Line", "--format", "json"]) == 1
+    rev = json.loads(capsys.readouterr().out)
+
+    assert fwd["summary"] == rev["summary"]
+    assert fwd["summary"]["changed"] == 2
+    assert fwd["summary"]["changed_cells"] == 4
+    assert fwd["summary"]["page_relocations"] == 1
+    assert fwd["page_relocations"] == [{"key": ["004"], "before_page": 1, "after_page": 2}]
+    assert rev["page_relocations"] == [{"key": ["004"], "before_page": 2, "after_page": 1}]
+    fwd_deltas = {(d["line"], d["column"]): (d["before"], d["after"]) for d in fwd["cell_deltas"]}
+    rev_deltas = {(d["line"], d["column"]): (d["before"], d["after"]) for d in rev["cell_deltas"]}
+    assert fwd_deltas[("001", "Amount")] == ("16.25", "19.50")
+    assert rev_deltas[("001", "Amount")] == ("19.50", "16.25")
+    assert fwd_deltas[("005", "Amount")] == ("26.00", "22.75")
+    assert rev_deltas[("005", "Amount")] == ("22.75", "26.00")
+
+
