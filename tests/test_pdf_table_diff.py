@@ -628,3 +628,88 @@ def test_diff_output_file_and_overwrite_guard(tmp_path: Path, capsys: Capture) -
     assert capsys.readouterr().out == ""
     assert main(["diff", original, edited, "--key", "Line", "--output", edited]) == 2
     assert "overwrite" in capsys.readouterr().err.lower()
+
+
+def test_intermediate_subtotal_resumes_and_terminal_after_data_rejects() -> None:
+    """Keep rows resuming after an intermediate Subtotal while rejecting rows after Invoice total.
+
+    Returns:
+        None.
+    """
+    with_subtotal = _document([
+        [(30, "Line"), (90, "Description"), (450, "Amount")],
+        [(30, "001"), (90, "Freight charge"), (450, "10.00")],
+        [(90, "Subtotal"), (450, "10.00")],
+        [(30, "002"), (90, "Handling fee"), (450, "5.00")],
+        [(90, "Invoice total"), (450, "15.00")],
+    ])
+    table = PdfPlumberExtractor().extract(with_subtotal, "Line")
+    assert [r.cells["Line"] for r in table.rows] == ["001", "002"]
+
+    bad_terminal = _document([
+        [(30, "Line"), (90, "Description"), (450, "Amount")],
+        [(30, "001"), (90, "Freight charge"), (450, "10.00")],
+        [(90, "Invoice total"), (450, "10.00")],
+        [(30, "002"), (90, "Trailing surprise item"), (450, "5.00")],
+    ])
+    with pytest.raises(UnsupportedLayoutError, match="terminal"):
+        PdfPlumberExtractor().extract(bad_terminal, "Line")
+
+
+def test_description_containing_banner_words_not_dropped() -> None:
+    """Do not drop keyed rows or wrapped descriptions containing banner-like text.
+
+    Returns:
+        None.
+    """
+    data = _document([
+        [(30, "Line"), (100, "Description"), (450, "Amount")],
+        [(30, "001"), (100, "Page 1 of 2 manual"), (450, "20.00")],
+        [(100, "continued installation support")],
+    ])
+    table = PdfPlumberExtractor().extract(data, "Line")
+    assert len(table.rows) == 1
+    assert table.rows[0].cells["Description"] == "Page 1 of 2 manual continued installation support"
+
+
+def test_wide_description_before_nonnumeric_column() -> None:
+    """Keep wide text intact before nonnumeric columns like Unit or Status.
+
+    Returns:
+        None.
+    """
+    data = _document([
+        [(30, "Line"), (85, "Description"), (340, "Unit"), (460, "Amount")],
+        [(30, "001"), (85, "Finishing strip with reinforced cotton backing"), (340, "EA"), (460, "25.00")],
+    ])
+    table = PdfPlumberExtractor().extract(data, "Line")
+    assert table.rows[0].cells["Description"] == "Finishing strip with reinforced cotton backing"
+    assert table.rows[0].cells["Unit"] == "EA"
+
+
+def test_description_key_invariant_and_currency_unkeyed_guards() -> None:
+    """Resolve Description keys after wrap folding and reject currency or unkeyed numeric lines.
+
+    Returns:
+        None.
+    """
+    rows = _items()[:2]
+    extracted_unkeyed = PdfPlumberExtractor().extract(_invoice(rows))
+    extracted_desc_key = PdfPlumberExtractor().extract(_invoice(rows), "Line,Description")
+    assert len(extracted_unkeyed.rows) == len(extracted_desc_key.rows) == 2
+
+    currency_wrap = _document([
+        [(30, "Line"), (90, "Description"), (450, "Amount")],
+        [(30, "001"), (90, "Hardware kit"), (450, "50.00")],
+        [(90, "110.00 USD")],
+    ])
+    with pytest.raises(UnsupportedLayoutError, match="Ambiguous description"):
+        PdfPlumberExtractor().extract(currency_wrap)
+
+    mixed_unkeyed = _document([
+        [(30, "Line"), (90, "Description"), (450, "Amount")],
+        [(30, "001"), (90, "Hardware kit"), (450, "50.00")],
+        [(90, "More pencils"), (450, "123.44")],
+    ])
+    with pytest.raises(UnsupportedLayoutError, match="Ambiguous unkeyed"):
+        PdfPlumberExtractor().extract(mixed_unkeyed)

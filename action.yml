@@ -79,8 +79,10 @@ runs:
           exit 2
         fi
 
-        JSON_OUT="$RUNNER_TEMP/pdf-table-diff.json"
-        MD_OUT="$RUNNER_TEMP/pdf-table-diff.md"
+        TMP_DIR="$(mktemp -d "${RUNNER_TEMP}/pdf-table-diff.XXXXXX")"
+        trap 'rm -rf "$TMP_DIR"' EXIT
+        JSON_OUT="$TMP_DIR/diff.json"
+        MD_OUT="$TMP_DIR/diff.md"
 
         set +e
         CMD=(pdf-table-diff diff "$INPUT_BEFORE" "$INPUT_AFTER" --key "$INPUT_KEY" --format json --output "$JSON_OUT")
@@ -93,28 +95,29 @@ runs:
 
         echo "exit_code=$EC" >> "$GITHUB_OUTPUT"
 
-        if [[ "$EC" -eq 2 ]]; then
-          echo "::error::pdf-table-diff rejected the layout, keys, or PDF input (exit code 2)."
+        if [[ "$EC" -ne 0 && "$EC" -ne 1 ]]; then
+          echo "::error::pdf-table-diff rejected the layout, keys, or PDF input (exit code $EC)."
+          exit "$EC"
+        fi
+
+        python -c "import json,sys; d=json.load(open(sys.argv[1],encoding='utf-8'))['summary']; print('has_changes=' + ('true' if any([d['changed_cells'],d['added'],d['removed']]) else 'false')); print(f'changed_cells={d[\"changed_cells\"]}'); print(f'added_rows={d[\"added\"]}'); print(f'removed_rows={d[\"removed\"]}'); print(f'page_relocations={d[\"page_relocations\"]}')" "$JSON_OUT" >> "$GITHUB_OUTPUT"
+
+        set +e
+        MD_CMD=(pdf-table-diff diff "$INPUT_BEFORE" "$INPUT_AFTER" --key "$INPUT_KEY" --format markdown --output "$MD_OUT")
+        if [[ "$INPUT_FAIL_ON_PAGE_SHIFT" == "true" ]]; then
+          MD_CMD+=(--fail-on-page-shift)
+        fi
+        "${MD_CMD[@]}"
+        MD_EC=$?
+        set -e
+
+        if [[ "$MD_EC" -ne "$EC" ]] || [[ ! -s "$MD_OUT" ]]; then
+          echo "::error::Markdown report generation failed or diverged from JSON diff (json=$EC, md=$MD_EC)."
           exit 2
         fi
 
-        python - <<'PY' "$JSON_OUT" >> "$GITHUB_OUTPUT"
-        import json, sys
-        data = json.load(open(sys.argv[1], encoding="utf-8"))
-        summary = data["summary"]
-        has_changes = any([summary["changed_cells"], summary["added"], summary["removed"]])
-        print(f"has_changes={'true' if has_changes else 'false'}")
-        print(f"changed_cells={summary['changed_cells']}")
-        print(f"added_rows={summary['added']}")
-        print(f"removed_rows={summary['removed']}")
-        print(f"page_relocations={summary['page_relocations']}")
-        PY
-
-        set +e
-        pdf-table-diff diff "$INPUT_BEFORE" "$INPUT_AFTER" --key "$INPUT_KEY" --format markdown --output "$MD_OUT"
-        set -e
-
         if [[ -n "$INPUT_REPORT_PATH" ]]; then
+          python -c "import os,sys; t,b,a=sys.argv[1:4]; os.path.exists(t) and any(os.path.exists(p) and os.path.samefile(t,p) for p in (b,a)) and sys.exit('report_path must not point to an input PDF.')" "$INPUT_REPORT_PATH" "$INPUT_BEFORE" "$INPUT_AFTER"
           mkdir -p "$(dirname "$INPUT_REPORT_PATH")"
           cp "$MD_OUT" "$INPUT_REPORT_PATH"
         fi
@@ -123,7 +126,7 @@ runs:
           cat "$MD_OUT" >> "$GITHUB_STEP_SUMMARY"
         fi
 
-        if [[ "$INPUT_FAIL_ON_CHANGE" == "true" && "$EC" -eq 1 ]]; then
+        if [[ "$EC" -eq 1 && ( "$INPUT_FAIL_ON_CHANGE" == "true" || "$INPUT_FAIL_ON_PAGE_SHIFT" == "true" ) ]]; then
           echo "::error::Differences detected between before and after PDFs."
           exit 1
         fi

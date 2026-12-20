@@ -31,9 +31,14 @@ _BANNER = re.compile(
     r"^(?:continued\b|prices? and amounts?\b|(?:invoice|order|payment) summary\b)"
     r"|\bcontinued\s*\)?$|\bpage\s+\d+\s+of\s+\d+\b", re.I,
 )
-_SUMMARY = re.compile(
-    r"^(?:(?:(?:page|invoice|grand|net|order|section)\s+)?(?:sub[ -]?)?total"
-    r"(?:\s+(?:due|amount|payable))?|(?:balance|amount) due)\b"
+_SUBTOTAL = re.compile(
+    r"^(?:(?:page|section|group|category)\s+)?sub[ -]?total"
+    r"(?:\s+(?:due|amount|payable))?\b"
+    r"(?=\s*(?:$|[:(+$€£¥0-9−-]|[A-Z]{3}\s+\d))", re.I,
+)
+_TERMINAL_SUMMARY = re.compile(
+    r"^(?:(?:(?:invoice|grand|net|order)\s+)?total(?:\s+(?:due|amount|payable))?|"
+    r"(?:balance|amount)\s+due)\b"
     r"(?=\s*(?:$|[:(+$€£¥0-9−-]|[A-Z]{3}\s+\d))", re.I,
 )
 _END = re.compile(r"^(?:table continues|no payment due|continued on (?:the )?next page)\b", re.I)
@@ -135,23 +140,73 @@ def _header(words: _Band) -> _Band:
     return spans
 
 
-def _is_footer(line: _Band, text: str, page: Page, body: list[_Band]) -> bool:
-    """Recognize labelled footers and isolated folios at the foot of a page.
+def _phrases(words: _Band) -> _Band:
+    """Group adjacent words inside the same horizontal band into column-level phrases.
+
+    Args:
+        words: Sorted horizontal word spans on a physical band.
+    Returns:
+        Contiguous horizontal phrase spans separated by wider column gutters.
+    """
+    spans: _Band = []
+    for word in words:
+        if spans:
+            last = spans[-1]
+            gap = word.x0 - last.x1
+            line_h = max(last.bottom - last.top, word.bottom - word.top)
+            if gap <= min(12, 1.5 * line_h):
+                spans[-1] = _Span.join((last, word))
+                continue
+        spans.append(word)
+    return spans
+
+
+def _has_leading_id(line: _Band, headers: _Band) -> bool:
+    """Check whether a band carries a tight token inside a leading identifier column.
+
+    Args:
+        line: Candidate physical band.
+        headers: Active column headers.
+    Returns:
+        True when column 0 is an identifier before summary labels and first phrase stays in col 0.
+    """
+    if not headers or not line:
+        return False
+    if label(headers[0].text) not in IDENTIFIERS or len(headers) < 2:
+        return False
+    spans = _phrases(line)
+    if len(spans) < 2:
+        return False
+    first = spans[0]
+    midpoint = (headers[0].x1 + headers[1].x0) / 2
+    return first.x0 < midpoint and first.x1 < headers[1].x0
+
+
+def _footer_kind(line: _Band, text: str, page: Page, body: list[_Band], headers: _Band) -> str | None:
+    """Classify a summary or page-furniture band without misclassifying keyed rows.
 
     Args:
         line: Current physical band.
         text: Joined band text.
         page: Source page for position and number.
         body: Bands already accepted as data.
+        headers: Active table header spans.
     Returns:
-        True for a summary, terminal notice or page number.
+        'subtotal', 'terminal', or None for regular data rows.
     """
-    if _PAGE.search(text) or _END.search(text) or _SUMMARY.search(text):
-        return True
-    if not body or text != str(page.page_number) or line[0].top < page.height * 0.9:
-        return False
-    gap = line[0].top - max(w.bottom for w in body[-1])
-    return gap > 2 * (line[0].bottom - line[0].top)
+    if _has_leading_id(line, headers):
+        return None
+    if _SUBTOTAL.search(text):
+        return "subtotal"
+    if _END.search(text) or _TERMINAL_SUMMARY.search(text):
+        return "terminal"
+    if _PAGE.search(text) and (not headers or line[0].x0 <= headers[0].x1 or line[0].top >= page.height * 0.85):
+        return "terminal"
+    if body and text == str(page.page_number) and line[0].top >= page.height * 0.9:
+        gap = line[0].top - max(w.bottom for w in body[-1])
+        if gap > 2 * (line[0].bottom - line[0].top):
+            return "terminal"
+    return None
 
 
 def _numeric_tail(headers: _Band, words: _Band, start: int) -> _Band:
@@ -187,7 +242,7 @@ def _numeric_tail(headers: _Band, words: _Band, start: int) -> _Band:
 
 
 def _boundaries(headers: _Band, body: list[_Band]) -> list[float]:
-    """Refine gutters with aligned body edges, including right-justified numbers.
+    """Refine gutters with aligned body phrases, including right-justified numbers and wide text.
 
     Args:
         headers: Ordered, non-overlapping column labels.
@@ -209,11 +264,30 @@ def _boundaries(headers: _Band, body: list[_Band]) -> list[float]:
             if abs(word.x0 - headers[index].x0) <= (word.bottom - word.top) / 2:
                 left[index] = min(left[index], word.x0)
                 right[index] = max(right[index], word.x1)
+        for span in _phrases(words):
+            index = bisect_right(edges, span.x0)
+            tolerance = max(6.0, (span.bottom - span.top) / 2)
+            # Expand cell bounds from aligned column phrases without crossing into the next column.
+            if abs(span.x0 - headers[index].x0) <= tolerance or abs(span.x1 - headers[index].x1) <= tolerance:
+                if index + 1 == len(headers) or span.x1 < left[index + 1] - 1:
+                    left[index] = min(left[index], span.x0)
+                    right[index] = max(right[index], span.x1)
     # The same right edge can serve values of very different widths. Measure the
     # full extent of each complete run before placing boundaries for sparse rows.
     for i, column in enumerate(zip(*tails), start):
         left[i] = min(word.x0 for word in column)
         right[i] = max(word.x1 for word in column)
+    for words in body:
+        for span in _phrases(words):
+            index = bisect_right(edges, span.x0)
+            if index + 1 < len(headers) and span.x0 < right[index] and span.x1 >= left[index + 1]:
+                # Only reject genuine bridges where a single phrase overlaps the next column's left edge.
+                if span.center < headers[index + 1].x0:
+                    raise UnsupportedLayoutError(
+                        f"Overlapping phrase across adjacent columns '{headers[index].text}' and '{headers[index + 1].text}'"
+                    )
+            if index + 1 < len(headers) and span.x0 >= left[index] - 6 and span.x1 < left[index + 1] - 1:
+                right[index] = max(right[index], span.x1)
     for i in range(len(edges)):
         if roles[i] in DESCRIPTIONS and roles[i + 1] in NUMERIC:
             # Leave the whole prose area available to long wrapped descriptions.
@@ -344,24 +418,41 @@ class PdfPlumberExtractor:
         headers: _Band = []
         body: list[_Band] = []
         ended = False
+        after_subtotal = False
         for line in lines:
             text = _Span.join(line).text
-            if ended or _is_footer(line, text, page, body):
+            footer = _footer_kind(line, text, page, body, headers)
+            if footer == "terminal":
                 skipped.append(f"Page {number} — {text}")
                 ended = bool(body)
                 continue
-            if _BANNER.search(text):
+            if footer == "subtotal":
+                skipped.append(f"Page {number} — {text}")
+                if body:
+                    after_subtotal = True
+                continue
+            if ended:
+                if headers and _has_leading_id(line, headers):
+                    raise reject("contains table rows after terminal summary")
+                skipped.append(f"Page {number} — {text}")
+                continue
+            if not headers and _BANNER.search(text):
                 skipped.append(f"Page {number} — {text}")
                 continue
             candidate = _header(line)
             if not candidate:
                 if headers:
+                    if after_subtotal and len(_phrases(line)) < 2:
+                        skipped.append(f"Page {number} — {text}")
+                        continue
+                    after_subtotal = False
                     body.append(line)
                 continue
             names = [normalize(h.text) for h in candidate]
             if len(set(names)) != len(names):
                 raise reject("has duplicate headers")
             if names == [normalize(h.text) for h in headers]:
+                after_subtotal = False
                 continue
             if headers:
                 roles = {label(h.text) for h in headers}
@@ -371,6 +462,7 @@ class PdfPlumberExtractor:
                 skipped.extend(f"Page {number} — {_Span.join(band).text}"
                                for band in [headers, *body])
                 body.clear()
+            after_subtotal = False
             headers = candidate
         if not headers or not body:
             raise reject("has no confident table header and data")

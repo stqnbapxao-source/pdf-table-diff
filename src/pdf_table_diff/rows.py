@@ -22,6 +22,11 @@ IDENTIFIERS = {
     "part", "part no", "part number", "id", "item code", "product code", "ref",
 }
 _NUMBER = re.compile(r"([+-]?)[$€£¥]?((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)")
+_CURRENCY_ONLY = re.compile(
+    r"^[+\-−]?\s*(?:(?:[$€£¥₹]|USD|EUR|GBP|CAD|AUD|CHF|JPY)\s*)?\d[\d.,'’]*"
+    r"(?:\s*(?:[$€£¥₹]|USD|EUR|GBP|CAD|AUD|CHF|JPY|%))?$",
+    re.I,
+)
 
 
 def label(name: str) -> str:
@@ -144,7 +149,6 @@ class InvoiceRowAssembler:
         schema = tuple(map(normalize, columns))
         if not all(schema) or len(set(schema)) != len(schema):
             raise UnsupportedLayoutError("Empty or ambiguous table headers")
-        keys = self.resolve_key(columns, key) if key is not None else ()
         rows: list[ExtractedRow] = []
         for page in parts:
             if not page.diagnostics.complete or not page.rows:
@@ -162,7 +166,7 @@ class InvoiceRowAssembler:
                     {new: band.cells[old] for old, new in rename.items()},
                     {rename[name]: boxes for name, boxes in band.boxes.items()},
                 )
-                self._append(rows, row, keys)
+                self._append(rows, row)
         warnings = [note for part in parts for note in part.diagnostics.warnings]
         if self.check_arithmetic:
             warnings.extend(self._arithmetic(columns, rows))
@@ -172,30 +176,45 @@ class InvoiceRowAssembler:
             warnings=tuple(dict.fromkeys(warnings)),
         )
         table = LogicalTable(columns, tuple(rows), diagnostics)
-        if keys:
-            self.index(table, keys)
+        if key is not None:
+            self.index(table, self.resolve_key(columns, key))
         return table
 
     @staticmethod
-    def _append(rows: list[ExtractedRow], row: ExtractedRow, keys: tuple[str, ...]) -> None:
-        """Join only isolated prose fragments in a description column.
+    def _is_prose_fragment(text: str) -> bool:
+        """Return True for prose descriptions rather than currency-qualified numbers.
+
+        Args:
+            text: Isolated description band text.
+        Returns:
+            True when text contains non-currency words.
+        """
+        stripped = text.strip()
+        if not stripped or _CURRENCY_ONLY.fullmatch(stripped):
+            return False
+        return any(ch.isalpha() for ch in stripped)
+
+    @classmethod
+    def _append(cls, rows: list[ExtractedRow], row: ExtractedRow) -> None:
+        """Join isolated prose fragments independently of diff keys and reject unkeyed numeric bands.
 
         Args:
             rows: Accumulator of logical rows.
             row: Current physical band.
-            keys: Display names that must be blank for a continuation.
         Returns:
             None.
         Raises:
-            UnsupportedLayoutError: Orphaned prose or an ambiguous numeric band.
+            UnsupportedLayoutError: Orphaned prose, currency-only fragment, or unkeyed numeric row.
         """
         filled = [name for name, value in row.cells.items() if value.strip()]
         roles = {label(name) for name in filled}
-        isolated = len(filled) == 1 and bool(roles & DESCRIPTIONS) and filled[0] not in keys
+        id_cols = [col for col in row.cells if label(col) in IDENTIFIERS]
+        has_identifier = any(row.cells[col].strip() for col in id_cols)
+        isolated = len(filled) == 1 and bool(roles & DESCRIPTIONS)
         if isolated:
             name = filled[0]
             text = row.cells[name]
-            if not rows or not any(ch.isalpha() for ch in text):
+            if not rows or not cls._is_prose_fragment(text):
                 raise UnsupportedLayoutError(f"Ambiguous description continuation on page {row.page}")
             previous = rows[-1]
             cells = dict(previous.cells)
@@ -204,7 +223,7 @@ class InvoiceRowAssembler:
             boxes[name] = boxes.get(name, ()) + row.boxes.get(name, ())
             rows[-1] = ExtractedRow(previous.page, cells, boxes)
             return
-        if not filled or (roles <= NUMERIC and any(label(c) in IDENTIFIERS for c in row.cells)):
+        if not filled or (id_cols and not has_identifier and (roles & NUMERIC)):
             raise UnsupportedLayoutError(f"Ambiguous unkeyed numeric band on page {row.page}")
         rows.append(row)
 
