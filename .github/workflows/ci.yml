@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install package and test dependencies
+        run: python -m pip install --no-cache-dir -e ".[dev]"
+      - name: Run pytest suite
+        run: pytest -q
+      - name: Verify CLI extraction and exit codes on synthetic demo PDFs
+        run: |
+          pdf-table-diff extract examples/demo-invoice-v1.pdf --format csv | head -n 6
+          set +e
+          pdf-table-diff diff examples/demo-invoice-v1.pdf examples/demo-invoice-v2.pdf --key Line --format markdown
+          EC=$?
+          set -e
+          test "$EC" -eq 1
+
+  action-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Smoke test composite GitHub Action on synthetic PDFs
+        id: demo_diff
+        uses: ./
+        with:
+          before: examples/demo-invoice-v1.pdf
+          after: examples/demo-invoice-v2.pdf
+          key: Line
+          fail_on_change: "false"
+          report_path: /tmp/demo-diff-report.md
+      - name: Assert Action outputs
+        run: |
+          test "${{ steps.demo_diff.outputs.has_changes }}" = "true"
+          test "${{ steps.demo_diff.outputs.changed_cells }}" = "4"
+          test "${{ steps.demo_diff.outputs.page_relocations }}" = "1"
+          test -s /tmp/demo-diff-report.md

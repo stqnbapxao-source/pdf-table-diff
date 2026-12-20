@@ -1,0 +1,129 @@
+name: "StructMint PDF Invoice & Table Diff"
+author: "StructMint"
+description: "Extract and diff multi-page borderless PDF invoice/schedule tables by composite row key; catches changed lines even when totals match."
+branding:
+  icon: "file-text"
+  color: "blue"
+
+inputs:
+  before:
+    description: "Path to baseline PDF file"
+    required: true
+  after:
+    description: "Path to revised PDF file"
+    required: true
+  key:
+    description: "Comma-separated key column name(s) matching table headers (for example: Line or Document,Line)"
+    required: true
+    default: "Line"
+  fail_on_change:
+    description: "Set to 'true' to fail the workflow step when table cell or row differences are found"
+    required: false
+    default: "false"
+  fail_on_page_shift:
+    description: "Set to 'true' (with fail_on_change='true') to also fail on unchanged rows that moved pages"
+    required: false
+    default: "false"
+  report_path:
+    description: "Optional path to save the Markdown diff report"
+    required: false
+    default: ""
+
+outputs:
+  has_changes:
+    description: "'true' if cell deltas, added rows, or removed rows were found"
+    value: ${{ steps.run_diff.outputs.has_changes }}
+  changed_cells:
+    description: "Total changed cells count"
+    value: ${{ steps.run_diff.outputs.changed_cells }}
+  added_rows:
+    description: "Total added rows count"
+    value: ${{ steps.run_diff.outputs.added_rows }}
+  removed_rows:
+    description: "Total removed rows count"
+    value: ${{ steps.run_diff.outputs.removed_rows }}
+  page_relocations:
+    description: "Unchanged rows that shifted across pages"
+    value: ${{ steps.run_diff.outputs.page_relocations }}
+  exit_code:
+    description: "Raw pdf-table-diff CLI exit code (0 unchanged, 1 changed, 2 error)"
+    value: ${{ steps.run_diff.outputs.exit_code }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.11"
+
+    - name: Install pdf-table-diff
+      shell: bash
+      run: |
+        python -m pip install --quiet --no-cache-dir "${GITHUB_ACTION_PATH}"
+
+    - name: Run deterministic PDF table diff
+      id: run_diff
+      shell: bash
+      env:
+        INPUT_BEFORE: ${{ inputs.before }}
+        INPUT_AFTER: ${{ inputs.after }}
+        INPUT_KEY: ${{ inputs.key }}
+        INPUT_FAIL_ON_CHANGE: ${{ inputs.fail_on_change }}
+        INPUT_FAIL_ON_PAGE_SHIFT: ${{ inputs.fail_on_page_shift }}
+        INPUT_REPORT_PATH: ${{ inputs.report_path }}
+      run: |
+        set -euo pipefail
+        if [[ ! -f "$INPUT_BEFORE" || ! -f "$INPUT_AFTER" ]]; then
+          echo "::error::Input PDF path not found (before='$INPUT_BEFORE', after='$INPUT_AFTER')."
+          exit 2
+        fi
+
+        JSON_OUT="$RUNNER_TEMP/pdf-table-diff.json"
+        MD_OUT="$RUNNER_TEMP/pdf-table-diff.md"
+
+        set +e
+        CMD=(pdf-table-diff diff "$INPUT_BEFORE" "$INPUT_AFTER" --key "$INPUT_KEY" --format json --output "$JSON_OUT")
+        if [[ "$INPUT_FAIL_ON_PAGE_SHIFT" == "true" ]]; then
+          CMD+=(--fail-on-page-shift)
+        fi
+        "${CMD[@]}"
+        EC=$?
+        set -e
+
+        echo "exit_code=$EC" >> "$GITHUB_OUTPUT"
+
+        if [[ "$EC" -eq 2 ]]; then
+          echo "::error::pdf-table-diff rejected the layout, keys, or PDF input (exit code 2)."
+          exit 2
+        fi
+
+        python - <<'PY' "$JSON_OUT" >> "$GITHUB_OUTPUT"
+        import json, sys
+        data = json.load(open(sys.argv[1], encoding="utf-8"))
+        summary = data["summary"]
+        has_changes = any([summary["changed_cells"], summary["added"], summary["removed"]])
+        print(f"has_changes={'true' if has_changes else 'false'}")
+        print(f"changed_cells={summary['changed_cells']}")
+        print(f"added_rows={summary['added']}")
+        print(f"removed_rows={summary['removed']}")
+        print(f"page_relocations={summary['page_relocations']}")
+        PY
+
+        set +e
+        pdf-table-diff diff "$INPUT_BEFORE" "$INPUT_AFTER" --key "$INPUT_KEY" --format markdown --output "$MD_OUT"
+        set -e
+
+        if [[ -n "$INPUT_REPORT_PATH" ]]; then
+          mkdir -p "$(dirname "$INPUT_REPORT_PATH")"
+          cp "$MD_OUT" "$INPUT_REPORT_PATH"
+        fi
+
+        if [[ -n "${GITHUB_STEP_SUMMARY:-}" && -f "$MD_OUT" ]]; then
+          cat "$MD_OUT" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+        if [[ "$INPUT_FAIL_ON_CHANGE" == "true" && "$EC" -eq 1 ]]; then
+          echo "::error::Differences detected between before and after PDFs."
+          exit 1
+        fi
